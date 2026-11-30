@@ -145,7 +145,8 @@ Panel {
   // Arrange screens: the connected screens as boxes to drag next to each other
   // (omext-screens keeps the arrangement, per set of screens, and gives it to
   // Hyprland). Dropped, a box goes to the nearest place beside another where
-  // it overlaps none, its edges in line with that one's when they are close.
+  // it overlaps none, its edges in line with that one's when they are close;
+  // a screen it leaves apart from the rest closes up (see tidyScreens).
   readonly property string screensTool: Quickshell.env("HOME") + "/.local/bin/omext-screens"
   property var screensDraft: []      // [{name, description, x, y, w, h}], as they would be
   property bool screensKept: false   // an arrangement is kept for these screens
@@ -175,28 +176,72 @@ Panel {
     screenSel = 0
     mode = "screens"
   }
-  function snapScreen(i, x, y) {
-    var d = screensDraft.map(s => Object.assign({}, s)), r = d[i]
-    var others = d.filter((s, j) => j !== i)
-    if (!others.length) { r.x = 0; r.y = 0; screensDraft = d; return }
-    var near = 90, best = null
-    function hits(cx, cy) { return others.some(q => cx < q.x + q.w && q.x < cx + r.w && cy < q.y + q.h && q.y < cy + r.h) }
-    for (var o of others) {
-      // Along the other's side: in line with its edges or middle when close, else where dropped (still touching).
+  // Edge to edge, always (as omext-screens has it): no screen over another, each
+  // beside another along an edge, all hanging together. Boxes are {x, y, w, h}.
+  readonly property int screenNear: 90    // this close to a line of the other's, in line with it
+  readonly property int screenShared: 60  // beside another, at least this much edge shared
+  function screenOver(a, b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+  function screenTouch(a, b) {
+    if (a.x + a.w === b.x || b.x + b.w === a.x) return Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 0
+    if (a.y + a.h === b.y || b.y + b.h === a.y) return Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 0
+    return false
+  }
+  function screenApart(a, b) {
+    return Math.hypot(Math.max(0, b.x - a.x - a.w, a.x - b.x - b.w), Math.max(0, b.y - a.y - a.h, a.y - b.y - b.h))
+  }
+  // The nearest place for r right beside one of the placed boxes, over none: along
+  // a side, in line with its edges or middle when close, else where r is (still
+  // sharing some of the edge).
+  function screenSnug(r, placed) {
+    var best = null
+    for (var o of placed) {
       var ys = [o.y, o.y + o.h - r.h, o.y + (o.h - r.h) / 2], xs = [o.x, o.x + o.w - r.w, o.x + (o.w - r.w) / 2]
-      var ay = ys.find(v => Math.abs(v - y) < near), ax = xs.find(v => Math.abs(v - x) < near)
-      if (ay === undefined) ay = Math.max(o.y - r.h + 60, Math.min(o.y + o.h - 60, y))
-      if (ax === undefined) ax = Math.max(o.x - r.w + 60, Math.min(o.x + o.w - 60, x))
+      var ay = ys.find(v => Math.abs(v - r.y) < screenNear), ax = xs.find(v => Math.abs(v - r.x) < screenNear)
+      if (ay === undefined) ay = Math.max(o.y - r.h + screenShared, Math.min(o.y + o.h - screenShared, r.y))
+      if (ax === undefined) ax = Math.max(o.x - r.w + screenShared, Math.min(o.x + o.w - screenShared, r.x))
       for (var c of [[o.x - r.w, ay], [o.x + o.w, ay], [ax, o.y - r.h], [ax, o.y + o.h]]) {
-        if (hits(c[0], c[1])) continue
-        var dist = Math.hypot(c[0] - x, c[1] - y)
-        if (!best || dist < best.dist) best = { x: Math.round(c[0]), y: Math.round(c[1]), dist: dist }
+        var at = { x: Math.round(c[0]), y: Math.round(c[1]), w: r.w, h: r.h }
+        if (placed.some(p => screenOver(at, p))) continue
+        var dist = Math.hypot(c[0] - r.x, c[1] - r.y)
+        if (!best || dist < best.dist) best = { x: at.x, y: at.y, dist: dist }
       }
     }
-    if (best) { r.x = best.x; r.y = best.y }
+    return best  // (right of the one reaching furthest right is always free)
+  }
+  // The screen `last` (just dragged) goes beside the others, wherever it was let
+  // go; the others stay where they are unless one is left over another or apart
+  // (a screen between them taken away), then it closes up. The largest is kept.
+  function tidyScreens(d, last) {
+    if (!d.length) return d
+    var big = d.reduce((m, s, j) => j !== last && (m < 0 || s.w * s.h > d[m].w * d[m].h) ? j : m, -1)
+    if (big < 0) { d[0].x = 0; d[0].y = 0; return d }
+    var placed = [big], rest = d.map((s, j) => j).filter(j => j !== big && j !== last)
+    if (last >= 0) rest.push(last)
+    while (rest.length) {
+      var on = placed.map(j => d[j]), i = last, best = null
+      // Next: one along an edge of those placed, else the nearest; the dragged one last.
+      for (var j of rest) {
+        if (j === last) continue
+        var k = (on.some(p => screenTouch(d[j], p)) ? 0 : 1e9) + Math.min.apply(null, on.map(p => screenApart(d[j], p)))
+        if (best === null || k < best) { best = k; i = j }
+      }
+      rest.splice(rest.indexOf(i), 1)
+      var r = d[i]
+      if (i === last || on.some(p => screenOver(r, p)) || !on.some(p => screenTouch(r, p))) {
+        var at = screenSnug(r, on)
+        r.x = at.x; r.y = at.y
+      }
+      placed.push(i)
+    }
     var left = Math.min.apply(null, d.map(s => s.x)), top = Math.min.apply(null, d.map(s => s.y))
     for (var s of d) { s.x -= left; s.y -= top }
-    screensDraft = d
+    return d
+  }
+  // A screen let go of (or moved by the arrows) at x, y: beside the nearest.
+  function snapScreen(i, x, y) {
+    var d = screensDraft.map(s => Object.assign({}, s))
+    d[i].x = x; d[i].y = y
+    screensDraft = tidyScreens(d, i)
   }
   function nudgeScreen(dx, dy) {
     var r = screensDraft[screenSel]
@@ -217,7 +262,8 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        try { var got = JSON.parse(text); root.screensDraft = got.screens || []; root.screensKept = !!got.kept; root.screensMode = got.mode || "single" }
+        // (Shown edge to edge even if they aren't now: Apply puts them so.)
+        try { var got = JSON.parse(text); root.screensDraft = root.tidyScreens(got.screens || [], -1); root.screensKept = !!got.kept; root.screensMode = got.mode || "single" }
         catch (e) { root.screensDraft = [] }
       }
     }

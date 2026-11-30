@@ -8,8 +8,11 @@ Usage:
   omext-screens set <JSON>       put them where the list says ([{"description": ..,
                                  "x": .., "y": ..}, ...], in layout pixels): now, and
                                  kept for this set of screens
-  omext-screens apply            the screens changed, or Hyprland read its config again:
-                                 the arrangement kept for the set connected, if there is one
+  omext-screens apply            the screens changed (came, went, or another scale or
+                                 resolution), or Hyprland read its config again:
+                                 the arrangement kept for the set connected, if there is one;
+                                 if there is none and the screens overlap or have a gap
+                                 between them, made edge to edge (and kept)
   omext-screens reset            forget the arrangement kept for the screens connected
                                  (your own Hyprland config places them again)
   omext-screens mode             JSON: what the screens show now ("mode": pc, duplicate,
@@ -23,7 +26,11 @@ work is one, the laptop with another screen at home another), in
 ~/.config/omext/screens.json. It is given to Hyprland as monitor rules, in a
 file of its own that the addon's hypr/screens.lua loads after your own
 monitors.lua; each rule keeps the screen's mode, scale and rotation as they
-are. Screens may not overlap, and are moved so the top left one is at 0, 0.
+are. The screens are always edge to edge: none over another, each beside
+another along an edge, all hanging together. A place asked for that isn't is
+moved to the nearest that is; when a screen's size changes (its scale or
+resolution) the kept arrangement is settled again, the edge it had against
+another kept. The top left screen is at 0, 0.
 
 The modes are a laptop's with another screen connected. Duplicate, extend and
 second-screen-only are Omarchy's own switches (omarchy hyprland monitor
@@ -51,6 +58,7 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "o
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "omext" / "arrange"
 RULES = STATE / "screens.lua"
 ONLY = STATE / "mode.lua"   # the laptop's screen only: the other screens off
+LAST = STATE / "screens-given.json"  # the rules last given to Hyprland, and when
 TOGGLES = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "omarchy" / "toggles" / "hypr"
 MODES = ("pc", "duplicate", "extend", "second")
 
@@ -77,6 +85,118 @@ def logical(m):
     return (round(h), round(w)) if m.get("transform", 0) % 2 else (round(w), round(h))
 
 
+# --- edge to edge ---------------------------------------------------------------
+# Screens are boxes [x, y, w, h] in layout pixels. An arrangement is right when
+# no two overlap and each touches another along an edge (a stretch of it, not a
+# corner), all of them hanging together: the pointer can always cross over, and
+# no part of the desktop is under another screen.
+NEAR = 90    # an edge this close to one of the other screen's lines up with it
+SHARED = 60  # beside another screen, at least this much of the edge is shared
+
+
+def overlap(a, b):
+    return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+
+
+def touch(a, b):
+    if a[0] + a[2] == b[0] or b[0] + b[2] == a[0]:
+        return min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]) > 0
+    if a[1] + a[3] == b[1] or b[1] + b[3] == a[1]:
+        return min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]) > 0
+    return False
+
+
+def apart(a, b):
+    dx = max(0, b[0] - (a[0] + a[2]), a[0] - (b[0] + b[2]))
+    dy = max(0, b[1] - (a[1] + a[3]), a[1] - (b[1] + b[3]))
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def beside(r, o):
+    """The places for box r right beside o, on each of its four sides: along
+    the side, in line with o's edges or middle when r is close to that, else
+    where r is now (still sharing some of the edge)."""
+    x, y, w, h = r
+    ys = [o[1], o[1] + o[3] - h, o[1] + (o[3] - h) / 2]
+    xs = [o[0], o[0] + o[2] - w, o[0] + (o[2] - w) / 2]
+    ay = next((v for v in ys if abs(v - y) < NEAR), max(o[1] - h + SHARED, min(o[1] + o[3] - SHARED, y)))
+    ax = next((v for v in xs if abs(v - x) < NEAR), max(o[0] - w + SHARED, min(o[0] + o[2] - SHARED, x)))
+    return [(o[0] - w, ay), (o[0] + o[2], ay), (ax, o[1] - h), (ax, o[1] + o[3])]
+
+
+def snug(r, placed):
+    """The nearest place for box r beside one of the placed boxes, over none."""
+    best = None
+    for o in placed:
+        for cx, cy in beside(r, o):
+            c = [round(cx), round(cy), r[2], r[3]]
+            if any(overlap(c, p) for p in placed):
+                continue
+            d = ((cx - r[0]) ** 2 + (cy - r[1]) ** 2) ** 0.5
+            if best is None or d < best[0]:
+                best = (d, c)
+    return best[1]  # (right of the box that reaches furthest right is always free)
+
+
+def tidy(boxes, first, last=None):
+    """Edge to edge: boxes[first] stays where it is, each other one in turn
+    (the nearest to those placed first, `last` at the end) stays where it is if
+    it touches one placed and is over none, else goes to the nearest place
+    beside them. `last` (a screen just dragged) always goes to such a place, so
+    it lines up. Then moved so the top left one is at 0, 0."""
+    boxes = [list(b) for b in boxes]
+    placed, rest = [first], [i for i in range(len(boxes)) if i not in (first, last)]
+    if last == first:
+        last = None
+    while rest or last is not None:
+        dragged = not rest
+        if rest:
+            # (one along an edge of those placed first, then the nearest)
+            i = min(rest, key=lambda j: (not any(touch(boxes[j], boxes[p]) for p in placed),
+                                         min(apart(boxes[j], boxes[p]) for p in placed)))
+            rest.remove(i)
+        else:
+            i, last = last, None
+        on, b = [boxes[p] for p in placed], boxes[i]
+        if dragged or any(overlap(b, p) for p in on) or not any(touch(b, p) for p in on):
+            boxes[i] = snug(b, on)
+        placed.append(i)
+    left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
+    return [[b[0] - left, b[1] - top, b[2], b[3]] for b in boxes]
+
+
+def edge_to_edge(boxes):
+    """No two over each other, and all hanging together edge to edge."""
+    if any(overlap(a, b) for i, a in enumerate(boxes) for b in boxes[i + 1:]):
+        return False
+    seen, todo = {0}, [0]
+    while todo:
+        i = todo.pop()
+        for j in range(len(boxes)):
+            if j not in seen and touch(boxes[i], boxes[j]):
+                seen.add(j)
+                todo.append(j)
+    return len(seen) == len(boxes)
+
+
+def resized(place, w, h, others):
+    """A kept place [x, y, w0, h0] for a screen now w x h (its scale or
+    resolution changed): the edge that met another screen's (beside it, or in
+    line with it) stays where it was, so a screen right of another, or with
+    its bottom in line with one, still is."""
+    x, y = place[0], place[1]
+    if len(place) < 4 or (place[2], place[3]) == (w, h):
+        return [x, y, w, h]
+    w0, h0 = place[2], place[3]
+    xs = {e for o in others for e in (o[0], o[0] + o[2])}
+    ys = {e for o in others for e in (o[1], o[1] + o[3])}
+    if x + w0 in xs and x not in xs:
+        x = x + w0 - w
+    if y + h0 in ys and y not in ys:
+        y = y + h0 - h
+    return [x, y, w, h]
+
+
 def lua(text):
     return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -89,7 +209,9 @@ def rules(monitors, places):
         at = places.get(name_of(m))
         if not at:
             continue
-        output = "desc:" + m["description"] if m.get("description") else m["name"]
+        # (The laptop's own screen by its name, as Omarchy's rules have it, so its
+        # scale menu and lid handling change this rule rather than lose to it.)
+        output = "desc:" + m["description"] if m.get("description") and not internal(m["name"]) else m["name"]
         mode = f"{m['width']}x{m['height']}@{m['refreshRate']:.3f}"
         extra = f", transform = {m['transform']}" if m.get("transform") else ""
         out.append(f"hl.monitor({{ output = {lua(output)}, mode = {lua(mode)}, position = {lua(f'{at[0]}x{at[1]}')}, "
@@ -99,9 +221,15 @@ def rules(monitors, places):
 
 def write_rules(lines):
     STATE.mkdir(parents=True, exist_ok=True)
-    had = RULES.exists() and "hl.monitor" in RULES.read_text()
-    RULES.write_text("-- Written by omext-screens (where the screens are); see omext-screens --help.\n" + "\n".join(lines) + "\n")
-    return had
+    was = RULES.read_text() if RULES.exists() else ""
+    text = "-- Written by omext-screens (where the screens are); see omext-screens --help.\n" + "\n".join(lines) + "\n"
+    if text != was:
+        # Hyprland reads its config again when this file changes: never let it
+        # see the file half written.
+        tmp = RULES.with_suffix(".tmp")
+        tmp.write_text(text)
+        tmp.replace(RULES)
+    return "hl.monitor" in was
 
 
 def cmd_list():
@@ -115,6 +243,51 @@ def cmd_list():
     print(json.dumps({"screens": out, "kept": bool(kept), "mode": mode_now()}, ensure_ascii=False))
 
 
+def box_of(m):
+    return [m["x"], m["y"], *logical(m)]
+
+
+def mirrored(monitors):
+    return any(m.get("mirrorOf") not in (None, "", "none") for m in monitors)
+
+
+def largest(boxes):
+    return max(range(len(boxes)), key=lambda i: boxes[i][2] * boxes[i][3])
+
+
+def settled(monitors, places):
+    """The kept places for these screens, edge to edge at the screens' sizes now
+    (a screen whose size changed keeps the edge it had against another)."""
+    kept = [places[name_of(m)] for m in monitors]
+    full = [p if len(p) >= 4 else [p[0], p[1], *logical(m)] for p, m in zip(kept, monitors)]
+    boxes = [resized(p, *logical(m), full[:i] + full[i + 1:]) for i, (p, m) in enumerate(zip(kept, monitors))]
+    boxes = tidy(boxes, largest(boxes))
+    return {name_of(m): b for m, b in zip(monitors, boxes)}
+
+
+def put(monitors, places, keep):
+    """Kept (when keep), in the rules file, and in force now if they aren't."""
+    if keep:
+        data = settings.read(CONFIG, {}) or {}
+        if data.get(key_of(monitors)) != places:
+            data[key_of(monitors)] = places
+            settings.write(CONFIG, data)
+    lines = rules(monitors, places)
+    write_rules(lines)
+    if any(places[name_of(m)][:2] != [m["x"], m["y"]] for m in monitors if name_of(m) in places):
+        # (apply runs when the screens' layout changes, this too: the same rules
+        # again within a few seconds didn't take, and aren't given again.)
+        said = " ".join(lines)
+        try:
+            last = json.loads(LAST.read_text())
+        except (OSError, ValueError):
+            last = {}
+        if last.get("rules") == said and time.time() - last.get("at", 0) < 5:
+            return
+        LAST.write_text(json.dumps({"rules": said, "at": time.time()}))
+        subprocess.run(["hyprctl", "eval", said], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def cmd_set(args):
     try:
         want = {str(s["description"]): (int(round(s["x"])), int(round(s["y"]))) for s in json.loads(args[0])}
@@ -124,23 +297,28 @@ def cmd_set(args):
     missing = [name_of(m) for m in monitors if name_of(m) not in want]
     if missing:
         die("no place given for " + ", ".join(missing))
-    boxes = []
-    for m in monitors:
-        w, h = logical(m)
-        x, y = want[name_of(m)]
-        boxes.append((name_of(m), x, y, w, h))
-    for i, a in enumerate(boxes):
-        for b in boxes[i + 1:]:
-            if a[1] < b[1] + b[3] and b[1] < a[1] + a[3] and a[2] < b[2] + b[4] and b[2] < a[2] + a[4]:
-                die(f"{a[0]} and {b[0]} would overlap")
-    left, top = min(b[1] for b in boxes), min(b[2] for b in boxes)
-    places = {b[0]: [b[1] - left, b[2] - top] for b in boxes}
-    data = settings.read(CONFIG, {}) or {}
-    data[key_of(monitors)] = places
-    settings.write(CONFIG, data)
-    lines = rules(monitors, places)
-    write_rules(lines)
-    subprocess.run(["hyprctl", "eval", " ".join(lines)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Edge to edge, whatever was asked: one over another or apart is moved beside.
+    boxes = [[*want[name_of(m)], *logical(m)] for m in monitors]
+    boxes = tidy(boxes, largest(boxes))
+    put(monitors, {name_of(m): b for m, b in zip(monitors, boxes)}, True)
+
+
+def steady():
+    """The screens once they hold still: a change of layout is told before the
+    screens have their new scale and place, and the old ones must not be put
+    back over it."""
+    def seen():
+        ms = hypr("monitors")
+        return ms, [(m["name"], m["x"], m["y"], m["width"], m["height"], m["scale"], m.get("transform")) for m in ms]
+    time.sleep(0.3)
+    ms, last = seen()
+    for _ in range(10):
+        time.sleep(0.25)
+        ms, now = seen()
+        if now == last:
+            break
+        last = now
+    return ms
 
 
 def cmd_apply():
@@ -149,23 +327,36 @@ def cmd_apply():
     inside, _ = every_screen()
     if (not inside or inside.get("disabled")) and only_off():
         reload()
-    monitors = hypr("monitors")
+    monitors = steady()
     places = (settings.read(CONFIG, {}) or {}).get(key_of(monitors))
-    if places:
-        lines = rules(monitors, places)
-        write_rules(lines)
-        subprocess.run(["hyprctl", "eval", " ".join(lines)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if mirrored(monitors):
+        # The same picture on both: the screens are where Omarchy's switch put them.
+        if places:
+            put(monitors, places, False)
+        return
+    if places and all(name_of(m) in places for m in monitors):
+        put(monitors, settled(monitors, places), True)
+    elif len(monitors) > 1 and not edge_to_edge([box_of(m) for m in monitors]):
+        # No arrangement kept, and your own config has them over each other or
+        # apart: edge to edge from where they are, kept from now on.
+        boxes = [box_of(m) for m in monitors]
+        boxes = tidy(boxes, largest(boxes))
+        put(monitors, {name_of(m): b for m, b in zip(monitors, boxes)}, True)
     elif write_rules([]):
         # Rules from another set of screens were in force: your own config's again.
         subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def internal(name):
+    own = os.environ.get("OMEXT_INTERNAL")  # (a laptop screen under another name)
+    return name == own if own else bool(re.match(r"(eDP|LVDS|DSI)-", name))
 
 
 def every_screen():
     """The screens connected, the ones turned off too: the laptop's own, the others."""
     found = [m for m in json.loads(subprocess.run(["hyprctl", "monitors", "all", "-j"], capture_output=True, text=True,
                                                   check=True).stdout) if m["name"] != "FALLBACK"]
-    own = os.environ.get("OMEXT_INTERNAL")  # (a laptop screen under another name)
-    inside = next((m for m in found if (m["name"] == own if own else re.match(r"(eDP|LVDS|DSI)-", m["name"]))), None)
+    inside = next((m for m in found if internal(m["name"])), None)
     return inside, [m for m in found if m is not inside]
 
 
@@ -257,7 +448,12 @@ def main():
     elif cmd == "set":
         cmd_set(rest)
     elif cmd == "apply":
-        cmd_apply()
+        # One at a time: a change of the screens is told more than once.
+        import fcntl
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(STATE / "apply.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            cmd_apply()
     elif cmd == "reset":
         cmd_reset()
     elif cmd == "mode":

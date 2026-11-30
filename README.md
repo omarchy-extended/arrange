@@ -86,8 +86,17 @@ The panel's "Arrange screens" (or `s`) takes the panel's place with a view of
 its own (Back to layouts, or Esc, leaves it; the panel opens on its usual view
 again) and shows the connected screens as boxes.
 Drag one next to another: it lands beside the nearest, its edges in line with
-that one's when they are close, and never over another. Tab chooses a screen
-and the arrows move it; Enter applies, Esc leaves.
+that one's when they are close. The screens are always edge to edge: never one
+over another, never a gap between them (a screen left apart when another is
+dragged away closes up). Tab chooses a screen and the arrows move it; Enter
+applies, Esc leaves.
+
+When a screen's size changes (another scale, say from Omarchy's scaling menu,
+or another resolution) the arrangement is settled again at the new size: a
+screen keeps the edge it had against another (the laptop right of the big
+screen with their bottoms in line still is), and nothing ends up over or apart
+from the rest. Screens that come up overlapping or apart with no arrangement
+kept (from your own `monitors.lua`) are put edge to edge too, and that is kept.
 
 The arrangement is kept for that set of screens (the laptop with the big
 screen at work is one set, the laptop with another screen at home another)
